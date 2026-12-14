@@ -12,6 +12,8 @@
 #include "console.h"
 #include "fdt.h"
 #include "loader.h"
+#include "menu.h"
+#include "pmic.h"
 #include "ramlog.h"
 #include "log.h"
 #include "sde.h"
@@ -82,6 +84,15 @@ static void set_reboot_bootloader(void)
 		   rd32(IMEM_RESTART_REASON));
 }
 
+#ifndef SHIM_NO_MENU
+static void clear_reboot_reason(void)
+{
+	int rc = pmic_reboot_reason_set(PMIC_PON_REASON_NORMAL);
+	wr32(IMEM_RESTART_REASON, 0);
+	log_printf("reboot reason: cleared for normal boot (rc %d)\n", rc);
+}
+#endif
+
 /*
  * Make PS_HOLD resets (PSCI SYSTEM_RESET, and TZ after a watchdog bite)
  * PMIC hard resets, as Linux does on reboot (qcom,system-reset): ABL leaves
@@ -141,6 +152,9 @@ void exc_handler(uint64_t slot, uint64_t *regs)
 	log_printf("\n*** EXCEPTION slot %lu esr %lx elr %lx far %lx spsr %lx x0 %lx x1 %lx lr %lx\n",
 		   slot, rsr("esr_el1"), rsr("elr_el1"), rsr("far_el1"), rsr("spsr_el1"),
 		   regs[0], regs[1], regs[31]);
+#ifdef SHIM_STANDALONE
+	set_reboot_bootloader();
+#endif
 	save_log("exception");
 	reset();
 }
@@ -263,7 +277,9 @@ void shim_main(uintptr_t dtb)
 	int spmi_ok = !spmi_init();
 	if (spmi_ok) {
 		log_pmic();
+#ifndef SHIM_STANDALONE
 		set_reboot_bootloader();
+#endif
 		set_hard_reset();
 		sunfish_pmic_gpios();
 	}
@@ -328,9 +344,73 @@ void shim_main(uintptr_t dtb)
 	sde_sample("autorefresh", 16, 20);
 	save_log("display");
 
-	/* An XNU payload in the ramdisk means: boot it. */
-	struct loader_fb lfb = { fb, stride, FB_W, FB_H, save_before_jump };
-	if (loader_has_payload(dtb))
+	/* Interactive OLED bootloader menu when display is active. */
+	struct loader_fb lfb;
+	lfb.base = fb;
+	lfb.stride = stride;
+	lfb.width = FB_W;
+	lfb.height = FB_H;
+	lfb.before_jump = save_before_jump;
+	int has_payload = loader_has_payload(dtb);
+#ifndef SHIM_NO_MENU
+	if (con_ok) {
+		struct menu_ctx mctx;
+		mctx.spmi_ok = spmi_ok;
+		mctx.ufs_ok = ufs_ok;
+		mctx.has_payload = has_payload;
+#ifdef SHIM_STANDALONE
+		mctx.standalone = 1;
+#else
+		mctx.standalone = 0;
+#endif
+		mctx.dtb = dtb;
+		mctx.fb_base = fb;
+		mctx.fb_stride = stride;
+		mctx.bat.valid = 0;
+		mctx.bat.mv = 0;
+		mctx.bat.ma = 0;
+		mctx.bat.current_valid = 0;
+		mctx.bat.external = 0;
+		mctx.bat.charging = 0;
+		mctx.bat.full = 0;
+		mctx.bat.est_pct = 0;
+		if (spmi_ok)
+			pmic_read_battery(&mctx.bat);
+
+		enum menu_action act = menu_run(&mctx);
+		if (act == MENU_REBOOT_FASTBOOT) {
+			if (spmi_ok)
+				set_reboot_bootloader();
+			save_log("menu fastboot");
+			reset();
+		}
+		if (act == MENU_REBOOT_NORMAL) {
+			if (spmi_ok)
+				clear_reboot_reason();
+			save_log("menu reboot normal");
+			reset();
+		}
+		const char *add_args = 0, *del_args = 0;
+		menu_boot_args(act, &add_args, &del_args);
+		if (has_payload) {
+			if (spmi_ok)
+				set_reboot_bootloader();
+			wdt_arm(30);
+		}
+		const char *why = loader_boot_ex(dtb, &lfb, add_args, del_args);
+		log_printf("loader: %s\n", why);
+		con_clear(DARK_RED);
+		con_row_bar(0, " XNU BOOT FAILED", YELLOW, RED);
+		con_set_row(2);
+		con_str("loader", why);
+		delay_ms(5000);
+		if (spmi_ok)
+			set_reboot_bootloader();
+		save_log("boot failed");
+		reset();
+	}
+#endif
+	if (has_payload)
 		wdt_arm(30);
 	const char *why = loader_boot(dtb, &lfb);
 	log_printf("loader: %s\n", why);

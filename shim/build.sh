@@ -3,10 +3,12 @@
 # layout (base 0, kernel 0x8000, ramdisk 0x1000000, tags 0x100, dtb 0x1f00000).
 #
 #   shim/build.sh [PAYLOAD] [OUT]   PAYLOAD: tools/mkpayload.py output (ramdisk);
-#                                   none -> probe-only image
+#                                   none -> probe/menu-only image
+#   STANDALONE=1 shim/build.sh ...  build standalone boot_b image (-DSHIM_STANDALONE)
+#   SHIM_ONLY=1  shim/build.sh      compile & verify Image.lz4 only (skip boot.img)
 #   SHIM_CFLAGS=-DSHIM_SHOWLOG shim/build.sh "" OUT
 #                                   show the logs on UFS on screen (showlog.c)
-# Needs Homebrew llvm + lld; the DTB is the stock boot.img's (stock/dtb).
+# Needs llvm + lld + lz4; the DTB is the stock boot.img's (stock/dtb).
 set -euo pipefail
 cd "$(dirname "$0")"
 ROOT=$(cd .. && pwd)
@@ -15,10 +17,14 @@ if [ -d /opt/homebrew/opt/llvm/bin ]; then
 else
 	LLVM=$(dirname "$(command -v clang)") LLD=$(dirname "$(command -v ld.lld)")
 fi
+EXTRA_CFLAGS="${SHIM_CFLAGS:-}"
+if [ "${STANDALONE:-0}" = 1 ]; then
+	EXTRA_CFLAGS="$EXTRA_CFLAGS -DSHIM_STANDALONE"
+fi
 CC="$LLVM/clang --target=aarch64-none-elf"
 CFLAGS="-O2 -ffreestanding -nostdlib -fno-builtin -fno-pic -fno-pie -mgeneral-regs-only -mstrict-align
-	-fno-stack-protector -fno-asynchronous-unwind-tables -Wall -Wextra ${SHIM_CFLAGS:-}"
-SRCS="start.S shim.c console.c log.c util.c mmu.c fdt.c loader.c ufs.c spmi.c sde.c showlog.c diag.c disptest.c gpuprobe.c gpufw.S smmuprobe.c ramlog.c"
+	-fno-stack-protector -fno-asynchronous-unwind-tables -Wall -Wextra -Werror $EXTRA_CFLAGS"
+SRCS="start.S shim.c console.c log.c util.c mmu.c fdt.c loader.c ufs.c spmi.c sde.c showlog.c diag.c disptest.c gpuprobe.c gpufw.S smmuprobe.c ramlog.c pmic.c cmdline.c menu.c"
 mkdir -p out
 objs=
 for f in $SRCS; do
@@ -38,19 +44,36 @@ $LLVM/llvm-objcopy -O binary out/shim.elf out/Image
 # ABL copies the file; pad to image_size so .bss/stacks exist as zeroed bytes.
 size=$($LLVM/llvm-nm out/shim.elf | awk '$3=="_end"{print $1}')
 truncate -s $((16#$size)) out/Image
+# Verify ARM64 Linux Image header magic ("ARM\x64" at offset 0x38).
+python3 -c '
+import sys
+with open("out/Image", "rb") as f:
+    f.seek(0x38)
+    m = f.read(4)
+if m != b"ARM\x64":
+    sys.exit(f"bad Image magic at 0x38: {m!r}")
+'
 # Google's ABL only takes compressed kernels (stock and TWRP are LZ4 frames);
 # an uncompressed Image is "Unsupported".
 lz4 -q -9 -B7 -f out/Image out/Image.lz4
+if [ "${SHIM_ONLY:-0}" = 1 ]; then
+	ls -l out/Image out/Image.lz4
+	exit 0
+fi
 if [ -n "${1:-}" ]; then
 	cp "$1" out/ramdisk.bin
 else
 	# ABL dislikes a zero-size ramdisk on some builds: an empty newc cpio.
 	(cd out && rm -rf rd && mkdir rd && cd rd && find . | cpio -o -H newc --quiet | gzip -9 > ../ramdisk.bin)
 fi
-OUT=${2:-out/shim-boot.img}
-MKBOOTIMG=${MKBOOTIMG:-$(command -v mkbootimg || echo "python3 $ROOT/downloads/mkbootimg/mkbootimg.py")}
+DEFAULT_OUT=out/shim-boot.img
+[ "${STANDALONE:-0}" = 1 ] && DEFAULT_OUT=out/shim-standalone.img
+OUT=${2:-$DEFAULT_OUT}
+DTB_PATH=${SHIM_DTB:-$ROOT/stock/dtb}
+[ -f "$DTB_PATH" ] || { echo "error: stock DTB not found at $DTB_PATH" >&2; exit 1; }
+MKBOOTIMG=${MKBOOTIMG:-"python3 $ROOT/tools/mkbootimg_v2.py"}
 $MKBOOTIMG \
-	--header_version 2 --kernel out/Image.lz4 --ramdisk out/ramdisk.bin --dtb "$ROOT/stock/dtb" \
+	--header_version 2 --kernel out/Image.lz4 --ramdisk out/ramdisk.bin --dtb "$DTB_PATH" \
 	--base 0 --kernel_offset 0x8000 --ramdisk_offset 0x1000000 --tags_offset 0x100 \
 	--dtb_offset 0x1f00000 --pagesize 4096 --os_version 13.0.0 --os_patch_level 2023-08 \
 	--cmdline "console=null" -o "$OUT"
@@ -58,7 +81,7 @@ $MKBOOTIMG \
 # ("Error verifying the received boot.img: Unsupported"), even unlocked: add
 # an unsigned hash footer (algorithm NONE) like TWRP's, padding to the boot
 # partition size.
-AVBTOOL=${AVBTOOL:-$(command -v avbtool || echo "python3 $ROOT/downloads/avb/avbtool.py")}
+AVBTOOL=${AVBTOOL:-"python3 $ROOT/tools/avb_footer.py"}
 $AVBTOOL add_hash_footer --image "$OUT" \
 	--partition_size 67108864 --partition_name boot
-ls -l out/Image "$OUT"
+ls -l out/Image out/Image.lz4 "$OUT"

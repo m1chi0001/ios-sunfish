@@ -1,0 +1,92 @@
+name: sunfish-bootloader
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'shim/**'
+      - 'tools/mkbootimg_v2.py'
+      - 'tools/avb_footer.py'
+      - 'tools/simg-sunfish.py'
+      - '.github/workflows/sunfish-bootloader.yml'
+  pull_request:
+    paths:
+      - 'shim/**'
+      - 'tools/mkbootimg_v2.py'
+      - 'tools/avb_footer.py'
+      - 'tools/simg-sunfish.py'
+      - '.github/workflows/sunfish-bootloader.yml'
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain and image dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld llvm gcc lz4 cpio hfsprogs python3
+
+      - name: Run C host unit tests
+        run: |
+          cc -Wall -Wextra -Werror -DSHIM_HOST_TEST -Ishim \
+            shim/test_host.c shim/cmdline.c shim/pmic.c shim/menu.c -o /tmp/test_host
+          /tmp/test_host
+
+      - name: Build AArch64 OLED bootloader (RAM + STANDALONE)
+        run: |
+          mkdir -p out/bootloader
+          SHIM_ONLY=1 bash shim/build.sh
+          cp shim/out/Image out/bootloader/Image-ram
+          cp shim/out/Image.lz4 out/bootloader/Image-ram.lz4
+          STANDALONE=1 SHIM_ONLY=1 bash shim/build.sh
+          cp shim/out/Image out/bootloader/Image-standalone
+          cp shim/out/Image.lz4 out/bootloader/Image-standalone.lz4
+          (cd out/bootloader && sha256sum * > SHA256SUMS)
+
+      - name: Verify mkbootimg_v2.py + avb_footer.py + unpack_bootv2.py round-trip
+        run: |
+          python3 - <<'EOF'
+          import os, subprocess, tempfile, shutil
+          with tempfile.TemporaryDirectory() as td:
+              k = os.path.join(td, "kernel")
+              r = os.path.join(td, "ramdisk")
+              d = os.path.join(td, "dtb")
+              img = os.path.join(td, "boot.img")
+              unp = os.path.join(td, "unpacked")
+              open(k, "wb").write(open("out/bootloader/Image-ram.lz4", "rb").read())
+              open(r, "wb").write(b"RAMDISK_TEST_1234" * 64)
+              open(d, "wb").write(b"\xd0\x0d\xfe\xed" + b"\x00" * 4092)
+              subprocess.check_call([
+                  "python3", "tools/mkbootimg_v2.py",
+                  "--header_version", "2", "--kernel", k, "--ramdisk", r, "--dtb", d,
+                  "--base", "0", "--kernel_offset", "0x8000", "--ramdisk_offset", "0x1000000",
+                  "--tags_offset", "0x100", "--dtb_offset", "0x1f00000", "--pagesize", "4096",
+                  "--os_version", "13.0.0", "--os_patch_level", "2023-08",
+                  "--cmdline", "console=null", "-o", img
+              ])
+              subprocess.check_call([
+                  "python3", "tools/avb_footer.py", "add_hash_footer",
+                  "--image", img, "--partition_size", "67108864", "--partition_name", "boot"
+              ])
+              assert os.path.getsize(img) == 67108864
+              subprocess.check_call(["python3", "tools/avb_footer.py", "verify", "--image", img])
+              subprocess.check_call(["python3", "tools/unpack_bootv2.py", img, unp])
+              assert open(os.path.join(unp, "kernel"), "rb").read() == open(k, "rb").read()
+              assert open(os.path.join(unp, "ramdisk"), "rb").read() == open(r, "rb").read()
+              assert open(os.path.join(unp, "dtb"), "rb").read() == open(d, "rb").read()
+              print("boot.img v2 + AVB round-trip OK")
+          EOF
+
+      - name: Verify simg-sunfish.py (zero FILL chunks)
+        run: |
+          truncate -s 32M /tmp/test_hfs.img
+          mkfs.hfsplus -s -J -v TestRoot /tmp/test_hfs.img
+          python3 tools/simg-sunfish.py /tmp/test_hfs.img /tmp/test_hfs.simg --verify --stats
+          rm -f /tmp/test_hfs.img /tmp/test_hfs.simg
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sunfish-bootloader
+          path: out/bootloader/

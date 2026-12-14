@@ -1,0 +1,319 @@
+name: build-all-ios16
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_config:
+        description: XNU kernel config (RELEASE / DEVELOPMENT / DEBUG)
+        default: DEVELOPMENT
+      clean_xnu:
+        description: Ignore incremental XNU build cache
+        default: "false"
+      skip_metal2:
+        description: Skip SweetMetal2 (Turnip + metal2vulkan) build
+        default: "false"
+      skip_userland:
+        description: Skip iOS 16 userland tools/daemons build
+        default: "false"
+
+concurrency:
+  group: build-all-ios16-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  DXB_REPO: https://github.com/blacktop/darwin-xnu-build
+  DXB_SHA: 663906528d1cd5ea8fde7de6f16de73db9511549
+  MACOS_VERSION: "13.5"
+  MACHINE_CONFIG: SWEET
+  DROPBEAR_VER: "2022.83"
+  DASH_VER: "0.5.12"
+  TOYBOX_VER: "0.8.11"
+  MESA_COMMIT: 85fda3b36405bcaea8bffc64aa4f2651dc90770d
+  UNIXNU_COMMIT: e95b37d97875bd8b30c976fcdef44d35d9c27bf3
+  M2V_COMMIT: 720ef1ce
+
+jobs:
+  bootloader:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld llvm gcc lz4 cpio python3
+
+      - name: Run C host unit tests
+        run: |
+          cc -Wall -Wextra -Werror -DSHIM_HOST_TEST -Ishim \
+            shim/test_host.c shim/cmdline.c shim/pmic.c shim/menu.c -o /tmp/test_host
+          /tmp/test_host
+
+      - name: Build OLED bootloader (RAM + STANDALONE)
+        run: |
+          mkdir -p out/bootloader
+          SHIM_ONLY=1 bash shim/build.sh
+          cp shim/out/Image out/bootloader/Image-ram
+          cp shim/out/Image.lz4 out/bootloader/Image-ram.lz4
+          STANDALONE=1 SHIM_ONLY=1 bash shim/build.sh
+          cp shim/out/Image out/bootloader/Image-standalone
+          cp shim/out/Image.lz4 out/bootloader/Image-standalone.lz4
+          (cd out/bootloader && sha256sum * > SHA256SUMS)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sunfish-bootloader
+          path: out/bootloader/
+
+  xnu:
+    runs-on: macos-14
+    timeout-minutes: 120
+    env:
+      KERNEL_CONFIG: ${{ inputs.kernel_config || 'DEVELOPMENT' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch darwin-xnu-build
+        run: |
+          git init -q dxb
+          git -C dxb fetch -q --depth 1 "$DXB_REPO" "$DXB_SHA"
+          git -C dxb checkout -q FETCH_HEAD
+          cp xnu/patches/*.patch xnu/patches/*.sh dxb/patches/
+          sed -i '' 's/ARCHS="x86_64 arm64e" VALID_ARCHS="x86_64 arm64e"/ARCHS="x86_64 arm64e arm64" VALID_ARCHS="x86_64 arm64e arm64"/' dxb/build.sh
+          grep -c 'VALID_ARCHS="x86_64 arm64e arm64"' dxb/build.sh
+
+      - name: Deps
+        run: |
+          brew install jq gum bash cmake ninja
+          printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/xcodes >/dev/null
+          sudo chmod +x /usr/local/bin/xcodes
+          XC=$(ls -d /Applications/Xcode_*.app | sort -V | head -1)
+          echo "DEVELOPER_DIR=$XC/Contents/Developer" >> "$GITHUB_ENV"
+          sudo xcode-select -s "$XC"
+          xcodebuild -version
+
+      - name: Restore incremental build cache
+        id: cache
+        if: inputs.clean_xnu != 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            dxb/xnu
+            dxb/build/xnu.obj
+            dxb/fakeroot
+          key: xnu-inc-${{ env.MACOS_VERSION }}-${{ env.KERNEL_CONFIG }}-${{ env.MACHINE_CONFIG }}-${{ github.run_id }}
+          restore-keys: xnu-inc-${{ env.MACOS_VERSION }}-${{ env.KERNEL_CONFIG }}-${{ env.MACHINE_CONFIG }}-
+
+      - name: Re-patch cached source
+        if: steps.cache.outputs.cache-matched-key != ''
+        working-directory: dxb
+        run: |
+          set -euo pipefail
+          P=$RUNNER_TEMP/prep
+          rm -rf "$P" && mkdir -p "$P"
+          cp -a xnu "$P/xnu"
+          (cd "$P/xnu" && git checkout -q -- . && git clean -fdqx)
+          ln -s "$PWD/patches" "$P/patches"
+          (
+            WORK_DIR=$P CODEQL=0 KDKROOT=${KDKROOT:-/nonexistent}
+            running() { echo "$*"; }; warning() { echo "$*"; }; error() { echo "$*" >&2; }
+            eval "$(sed -n '/^patches() {/,/^}/p' build.sh)"
+            patches
+          )
+          rsync -rlc --no-times --delete --exclude .git --itemize-changes "$P/xnu/" xnu/ | grep -v '^\.' | head -50 || true
+          sed -i '' 's/^    patches$/    true # patched by the cache step/' build.sh
+          rm -rf build/xnu.obj/kernel.* fakeroot/System/Library/Kernels/kernel.*
+
+      - name: Build XNU
+        working-directory: dxb
+        run: bash build.sh
+
+      - name: Save incremental build cache
+        if: success()
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            dxb/xnu
+            dxb/build/xnu.obj
+            dxb/fakeroot
+          key: xnu-inc-${{ env.MACOS_VERSION }}-${{ env.KERNEL_CONFIG }}-${{ env.MACHINE_CONFIG }}-${{ github.run_id }}
+
+      - name: Collect kernel
+        run: |
+          mkdir -p out
+          cp -R dxb/fakeroot/System/Library/Kernels/. out/
+          ls -la out
+          (cd out && shasum -a 256 kernel.* > SHA256SUMS)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: xnu-kernel
+          path: out/
+
+  userland:
+    if: inputs.skip_userland != 'true'
+    runs-on: macos-14
+    timeout-minutes: 45
+    steps:
+      - name: Toolchain
+        run: |
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          echo "SDK=$SDK" >> "$GITHUB_ENV"
+          mkdir -p "$HOME/bin"
+          printf '#!/bin/sh\nexec %s -arch arm64 -isysroot %s -miphoneos-version-min=16.0 "$@"\n' \
+            "$(xcrun -f clang)" "$SDK" > "$HOME/bin/ios-cc"
+          chmod +x "$HOME/bin/ios-cc"
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+          mkdir -p out
+
+      - name: dropbear
+        run: |
+          curl -fsSL "https://matt.ucc.asn.au/dropbear/releases/dropbear-$DROPBEAR_VER.tar.bz2" | tar xj
+          cd "dropbear-$DROPBEAR_VER"
+          cat > localoptions.h <<'EOF'
+          #define DROPBEAR_SVR_PASSWORD_AUTH 0
+          #define DROPBEAR_SVR_PAM_AUTH 0
+          #define DROPBEAR_SVR_PUBKEY_AUTH 1
+          #define DROPBEAR_SVR_MULTIUSER 1
+          #define DROPBEAR_X11FWD 0
+          #define DEFAULT_PATH "/var/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+          #define DEFAULT_ROOT_PATH "/var/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+          #define DSS_PRIV_FILENAME "/private/etc/dropbear/dropbear_dss_host_key"
+          #define RSA_PRIV_FILENAME "/private/etc/dropbear/dropbear_rsa_host_key"
+          #define ECDSA_PRIV_FILENAME "/private/etc/dropbear/dropbear_ecdsa_host_key"
+          #define ED25519_PRIV_FILENAME "/private/etc/dropbear/dropbear_ed25519_host_key"
+          EOF
+          ./configure --host=aarch64-apple-darwin CC=ios-cc --disable-zlib --disable-syslog \
+            --disable-lastlog --disable-utmp --disable-utmpx --disable-wtmp --disable-wtmpx \
+            --disable-loginfunc --disable-pututline --disable-pututxline --disable-harden
+          make -j4 PROGRAMS="dropbear dropbearkey scp dbclient" MULTI=1
+          cp dropbearmulti ../out/
+
+      - name: dash
+        run: |
+          curl -fsSL "http://gondor.apana.org.au/~herbert/dash/files/dash-$DASH_VER.tar.gz" | tar xz
+          cd "dash-$DASH_VER"
+          ./configure --host=aarch64-apple-darwin CC=ios-cc CC_FOR_BUILD=clang \
+            ac_cv_func_strchrnul=no
+          make -j4
+          cp src/dash ../out/
+
+      - name: toybox
+        continue-on-error: true
+        run: |
+          brew install gnu-sed >/dev/null
+          export PATH="$(brew --prefix gnu-sed)/libexec/gnubin:$PATH"
+          curl -fsSL "https://landley.net/toybox/downloads/toybox-$TOYBOX_VER.tar.gz" | tar xz
+          cd "toybox-$TOYBOX_VER"
+          mkdir -p ios-inc/sys
+          printf '#include <sys/ioctl.h>\n#include <stdint.h>\n#define DKIOCGETBLOCKSIZE _IOR(%s, 24, uint32_t)\n#define DKIOCGETBLOCKCOUNT _IOR(%s, 25, uint64_t)\n' "'d'" "'d'" > ios-inc/sys/disk.h
+          make macos_defconfig HOSTCC=cc
+          CC=ios-cc HOSTCC=cc CFLAGS="-I$PWD/ios-inc" make -j4 toybox
+          cp toybox ../out/
+
+      - uses: actions/checkout@v4
+        with:
+          path: repo
+
+      - name: wland, daemons, drivers, and phone tools
+        run: |
+          cd repo
+          sh phone/wifi/build.sh
+          for b in wland adspboot venusctl venusd venusc af_feed aprtest apr_tone i2cprobe camid drvbuzz hapticd btup btbridge bluetool-stub; do
+            [ -f "phone/wifi/out/$b" ] && cp "phone/wifi/out/$b" ../out/ || true
+          done
+          bash phone/tools/build.sh || echo "::warning::some phone tools failed"
+          for f in phone/tools/out/*; do
+            [ -f "$f" ] && [ -x "$f" ] && file -b "$f" | grep -q Mach-O && cp "$f" ../out/ || true
+          done
+          sh phone/camera/build.sh && cp phone/camera/out/camisp phone/camera/out/camera_avtest ../out/ || echo "::warning::camisp failed"
+          sh phone/audio/build.sh && cp -R phone/audio/out/SunfishAudio.driver ../out/ || echo "::warning::SunfishAudio.driver failed"
+          sh phone/video/build.sh && cp phone/video/out/vtstub.dylib phone/video/out/vtvenus.dylib ../out/ || echo "::warning::vtstub/vtvenus failed"
+
+      - name: Sign and checksum
+        run: |
+          cd out
+          for b in *; do
+            [ -f "$b" ] || continue
+            case "$b" in
+              dash|dropbearmulti|toybox) codesign -f -s - "$b" ;;
+            esac
+            file "$b"
+          done
+          shasum -a 256 $(find . -maxdepth 1 -type f -exec basename {} \; | sort) > SHA256SUMS
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ios-userland
+          path: out/
+
+  metal2:
+    if: inputs.skip_metal2 != 'true'
+    runs-on: macos-14
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain
+        run: |
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          mkdir -p work/userland/bin
+          printf '#!/bin/sh\nexec %s -arch arm64 -isysroot %s -miphoneos-version-min=16.0 "$@"\n' \
+            "$(xcrun -f clang)" "$SDK" > work/userland/bin/ios-cc
+          chmod +x work/userland/bin/ios-cc
+          brew install meson ninja bison flex glslang llvm >/dev/null
+          python3 -m venv work/turnip/venv
+          work/turnip/venv/bin/pip install -q meson mako pyyaml packaging
+          rustup toolchain install 1.98.0 --profile minimal --target aarch64-apple-ios
+
+      - name: Mesa source
+        run: |
+          git clone -q --filter=blob:none --no-checkout https://gitlab.freedesktop.org/mesa/mesa.git work/turnip/mesa
+          git -C work/turnip/mesa checkout -q "$MESA_COMMIT"
+          git clone -q --filter=blob:none https://github.com/UniXNU/UniXNU.git work/unixnu
+          git -C work/unixnu checkout -q "$UNIXNU_COMMIT"
+          cd work/turnip/mesa
+          for p in $(python3 -c "import json;print(' '.join(json.load(open('../../unixnu/scripts/data/adreno-compiler-inputs.json'))['patches']))"); do
+            echo "apply $p"
+            git apply --whitespace=nowarn "../../unixnu/$p"
+          done
+          for p in ../../../phone/turnip/patches/*.patch; do
+            echo "apply $p"
+            git apply --whitespace=nowarn "$p"
+          done
+
+      - name: Turnip
+        run: sh tools/build-turnip-ios.sh
+
+      - name: metal2vulkan bridge
+        run: |
+          git clone -q https://github.com/steelbrain/metal2vulkan.git work/metal2vulkan
+          git -C work/metal2vulkan checkout -q "$M2V_COMMIT"
+          for p in phone/metal2/bridge/patches/*.patch; do
+            echo "apply $p"
+            git -C work/metal2vulkan apply --whitespace=nowarn "$PWD/$p"
+          done
+          sed -i '' 's|/opt/homebrew/opt/llvm/bin/llvm-as|'"$(brew --prefix llvm)"'/bin/llvm-as|' tools/build-m2v-bridge.sh
+          sh tools/build-m2v-bridge.sh
+
+      - name: SweetMetal2.bundle
+        run: |
+          sh phone/metal2/build.sh
+          cp work/turnip/build-ios/src/freedreno/vulkan/libvulkan_freedreno.dylib phone/metal2/out/
+
+      - name: Turnip tests
+        run: |
+          sh phone/turnip/build.sh
+          work/userland/bin/ios-cc -x c++ -std=c++17 -O2 -I phone/turnip \
+            -o phone/turnip/out/v2test phone/turnip/v2test.cpp -lc++ -framework IOKit -framework CoreFoundation || true
+          codesign -f -s - phone/turnip/out/v2test 2>/dev/null || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: metal2
+          path: |
+            phone/metal2/out/
+            phone/turnip/out/
+            work/turnip/*.log
+            work/m2v-bridge/*.log

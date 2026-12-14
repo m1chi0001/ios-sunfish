@@ -42,17 +42,17 @@ void con_clear(uint32_t bg)
 	}
 }
 
-static void put_char(int col, char ch, uint32_t fg)
+static void put_char_bg(int r, int col, char ch, uint32_t fg, uint32_t bg)
 {
 	if (ch < 0x20 || ch > 0x7e)
 		ch = '?';
 	const unsigned char *g = font8x16[ch - 0x20];
-	int x0 = MARGIN + col * CH_W, y0 = TOP + row * CH_H;
-	if (!con_fb || x0 + CH_W > FB_W || y0 + CH_H > FB_H)
+	int x0 = MARGIN + col * CH_W, y0 = TOP + r * CH_H;
+	if (!con_fb || x0 + CH_W > FB_W || y0 + CH_H > FB_H || r < 0)
 		return;
 	for (int gy = 0; gy < 16; gy++)
 		for (int gx = 0; gx < 8; gx++) {
-			uint32_t c = (g[gy] & (0x80 >> gx)) ? fg : con_bg;
+			uint32_t c = (g[gy] & (0x80 >> gx)) ? fg : bg;
 			for (int sy = 0; sy < SCALE; sy++) {
 				volatile uint32_t *p = con_fb + (y0 + gy * SCALE + sy) * con_stride
 						       + x0 + gx * SCALE;
@@ -60,6 +60,11 @@ static void put_char(int col, char ch, uint32_t fg)
 					p[sx] = c;
 			}
 		}
+}
+
+static void put_char(int col, char ch, uint32_t fg)
+{
+	put_char_bg(row, col, ch, fg, con_bg);
 }
 
 static int put_str(int col, const char *s, uint32_t fg)
@@ -87,9 +92,40 @@ void con_home(void)
 	row = 0;
 }
 
+void con_set_row(int r)
+{
+	row = r < 0 ? 0 : r;
+}
+
 int con_rows(void)
 {
 	return (FB_H - TOP) / CH_H;
+}
+
+int con_cols(void)
+{
+	return (FB_W - 2 * MARGIN) / CH_W;
+}
+
+void con_row_bar(int r, const char *text, uint32_t fg, uint32_t bg)
+{
+	if (!con_fb || r < 0 || r >= con_rows())
+		return;
+	int y0 = TOP + r * CH_H;
+	for (int y = y0; y < y0 + CH_H; y++) {
+		volatile uint32_t *line = con_fb + y * con_stride;
+		for (int x = 0; x < FB_W; x++)
+			line[x] = bg;
+	}
+	int cols = con_cols();
+	int col = 0;
+	if (text) {
+		while (*text && col < cols) {
+			put_char_bg(r, col, *text, fg, bg);
+			text++;
+			col++;
+		}
+	}
 }
 
 /*

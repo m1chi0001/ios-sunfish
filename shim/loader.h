@@ -11,3 +11,7 @@ int loader_has_payload(uintptr_t dtb);
 
 /* Boot the SWEETXNU payload found in the ABL ramdisk; returns only on error. */
 const char *loader_boot(uintptr_t dtb, const struct loader_fb *fb);
+
+/* Same as loader_boot, applying optional boot-arg additions/removals. */
+const char *loader_boot_ex(uintptr_t dtb, const struct loader_fb *fb,
+			   const char *add_args, const char *del_args);

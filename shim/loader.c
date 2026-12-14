@@ -8,6 +8,7 @@
  * and caches off, x0 = boot_args (physical).
  */
 #include <stdint.h>
+#include "cmdline.h"
 #include "fdt.h"
 #include "loader.h"
 #include "ramlog.h"
@@ -86,6 +87,12 @@ int loader_has_payload(uintptr_t dtb)
 
 const char *loader_boot(uintptr_t dtb, const struct loader_fb *fb)
 {
+	return loader_boot_ex(dtb, fb, 0, 0);
+}
+
+const char *loader_boot_ex(uintptr_t dtb, const struct loader_fb *fb,
+			   const char *add_args, const char *del_args)
+{
 	uint64_t rd_start, rd_end;
 
 	if (!fdt_chosen_u64(dtb, "linux,initrd-start", &rd_start) ||
@@ -138,8 +145,19 @@ const char *loader_boot(uintptr_t dtb, const struct loader_fb *fb)
 	ba->Video.v_depth = 32;
 	ba->deviceTreeP = adt_pa - pa_of_va_base;	/* xnu reads it with the MMU on: a VA */
 	ba->deviceTreeLength = (uint32_t)p->adt_size;
-	for (int i = 0; i < BOOT_LINE_LENGTH; i++)
-		ba->CommandLine[i] = p->cmdline[i];
+	char cmd[CMDLINE_USABLE_SIZE];
+	for (unsigned i = 0; i < CMDLINE_USABLE_SIZE; i++)
+		cmd[i] = p->cmdline[i];
+	cmd[CMDLINE_USABLE_SIZE - 1] = '\0';
+	if ((add_args && *add_args) || (del_args && *del_args)) {
+		if (cmdline_apply(cmd, CMDLINE_USABLE_SIZE, add_args, del_args) != 0)
+			log_printf("loader: cmdline truncated\n");
+	}
+	for (unsigned i = 0; i < CMDLINE_USABLE_SIZE; i++)
+		ba->CommandLine[i] = cmd[i];
+	for (unsigned i = CMDLINE_USABLE_SIZE; i < BOOT_LINE_LENGTH; i++)
+		ba->CommandLine[i] = '\0';
+	log_printf("loader: cmdline: %s\n", cmd);
 	ba->memSizeActual = p->mem_size;
 	log_printf("loader: boot_args %lx top %lx\n", (uint64_t)ba_pa, (uint64_t)top);
 
@@ -152,7 +170,7 @@ const char *loader_boot(uintptr_t dtb, const struct loader_fb *fb)
 
 	uintptr_t entry_pa = p->entry_va + pa_of_va_base;
 	log_printf("loader: jump %lx\n", (uint64_t)entry_pa);
-	if (fb->before_jump)
+	if (fb && fb->before_jump)
 		fb->before_jump();
 
 	/* Everything was written with the MMU and caches off; drop any stale I-cache lines too. */

@@ -9,72 +9,63 @@
  */
 #include "menu.h"
 
+static const char *nth_str(const char *pool, int idx, int count, const char *fallback)
+{
+	if (idx < 0 || idx >= count)
+		return fallback;
+	for (int i = 0; i < idx; i++) {
+		while (*pool)
+			pool++;
+		pool++;
+	}
+	return pool;
+}
+
 const char *menu_item_label(int idx)
 {
-	switch (idx) {
-	case MENU_BOOT_NORMAL:
-		return "Normal iOS 16 Boot";
-	case MENU_BOOT_SAFE:
-		return "Safe Mode (no fstab)";
-	case MENU_BOOT_VERBOSE:
-		return "Verbose Console";
-	case MENU_BOOT_NOGPU:
-		return "Software / No GPU";
-	case MENU_VIEW_LOGS:
-		return "View UFS Logs";
-	case MENU_DIAG:
-		return "Hardware Diagnostics";
-	case MENU_REBOOT_NORMAL:
-		return "Reboot Normal (Android)";
-	case MENU_REBOOT_FASTBOOT:
-		return "Reboot to Fastboot";
-	default:
-		return "Unknown";
-	}
+	static const char pool[] =
+		"Normal iOS 16 Boot\0"
+		"Safe Mode (no fstab)\0"
+		"Verbose Console\0"
+		"Software / No GPU\0"
+		"View UFS Logs\0"
+		"Hardware Diagnostics\0"
+		"Reboot Normal (Android)\0"
+		"Reboot to Fastboot";
+	return nth_str(pool, idx, MENU_ITEM_COUNT, "Unknown");
 }
 
 const char *menu_item_desc(int idx)
 {
-	switch (idx) {
-	case MENU_BOOT_NORMAL:
-		return "Boot XNU with payload defaults";
-	case MENU_BOOT_SAFE:
-		return "Add sweetnofstab=1 (skip /etc/fstab)";
-	case MENU_BOOT_VERBOSE:
-		return "Add sweetfb_noconsole=0 -v";
-	case MENU_BOOT_NOGPU:
-		return "Force sweetgpu=0 sweetmtl=0";
-	case MENU_VIEW_LOGS:
-		return "Browse SHIMLOG & XNULOG from UFS";
-	case MENU_DIAG:
-		return "Live battery, keys, CPU, PON & FB";
-	case MENU_REBOOT_NORMAL:
-		return "Clear PON reason and reboot";
-	case MENU_REBOOT_FASTBOOT:
-		return "Enter fastboot bootloader";
-	default:
-		return "";
-	}
+	static const char pool[] =
+		"Boot XNU with payload defaults\0"
+		"Add sweetnofstab=1 (skip /etc/fstab)\0"
+		"Add sweetfb_noconsole=0 -v\0"
+		"Force sweetgpu=0 sweetmtl=0\0"
+		"Browse SHIMLOG & XNULOG from UFS\0"
+		"Live battery, keys, CPU, PON & FB\0"
+		"Clear PON reason and reboot\0"
+		"Enter fastboot bootloader";
+	return nth_str(pool, idx, MENU_ITEM_COUNT, "");
 }
 
 void menu_boot_args(enum menu_action act, const char **add_args, const char **del_args)
 {
+	static const char pool[] =
+		"sweetnofstab=1\0"
+		"sweetfb_noconsole=0 -v\0"
+		"sweetgpu=0 sweetmtl=0";
 	const char *add = 0;
 	const char *del = 0;
-	switch (act) {
-	case MENU_BOOT_SAFE:
-		add = "sweetnofstab=1";
-		break;
-	case MENU_BOOT_VERBOSE:
-		add = "sweetfb_noconsole=0 -v";
-		break;
-	case MENU_BOOT_NOGPU:
-		add = "sweetgpu=0 sweetmtl=0";
-		break;
-	case MENU_BOOT_NORMAL:
-	default:
-		break;
-	}
+	int arg_idx = -1;
+	if (act == MENU_BOOT_SAFE)
+		arg_idx = 0;
+	else if (act == MENU_BOOT_VERBOSE)
+		arg_idx = 1;
+	else if (act == MENU_BOOT_NOGPU)
+		arg_idx = 2;
+	if (arg_idx >= 0)
+		add = nth_str(pool, arg_idx, 3, 0);
 	if (add_args)
 		*add_args = add;
 	if (del_args)

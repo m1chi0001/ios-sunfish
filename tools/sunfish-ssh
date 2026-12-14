@@ -4,5 +4,11 @@
 cd "$(dirname "$0")/.." || exit 1
 o="-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=20"
 k=work/userland/ssh/id_ed25519
+if [ -f "$k" ] && [ "$(stat -c %a "$k" 2>/dev/null || stat -f %Lp "$k" 2>/dev/null)" != "600" ]; then
+	mkdir -p "$HOME/.ssh" && chmod 700 "$HOME/.ssh"
+	k2="$HOME/.ssh/sunfish_id_ed25519"
+	cmp -s "$k" "$k2" 2>/dev/null || { cp "$k" "$k2" && chmod 600 "$k2"; }
+	k="$k2"
+fi
 [ $# -eq 0 ] && exec ssh -t $o -i $k root@192.168.7.2
 exec ssh $o -i $k root@192.168.7.2 "export PATH=/var/local/bin:/usr/bin:/bin:/usr/sbin:/sbin; $*"

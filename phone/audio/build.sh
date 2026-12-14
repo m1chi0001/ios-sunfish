@@ -6,7 +6,15 @@
 # Linux: tools/linux-ios-cc + ldid (like phone/wifi/build.sh). Install: tools/sunfish-install-audio.sh.
 set -e
 cd "$(dirname "$0")"
-CC=${CC:-../../tools/linux-ios-cc}
+if [ "$(uname -s)" = Darwin ]; then
+	CC=${CC:-ios-cc}
+	SIGN="codesign -f -s -"
+	NM=nm
+else
+	CC=${CC:-../../tools/linux-ios-cc}
+	SIGN=../../tools/linux-ios-sign
+	NM=llvm-nm
+fi
 D=out/SunfishAudio.driver
 rm -rf "$D"; mkdir -p "$D"
 $CC -O2 -Wall -Wno-unused-parameter -Wno-unused-function -bundle -I../camera -framework CoreFoundation \
@@ -14,6 +22,10 @@ $CC -O2 -Wall -Wno-unused-parameter -Wno-unused-function -bundle -I../camera -fr
 	-o "$D/SunfishAudio" audio_plugin.c ../camera/inject_media.c ../camera/camera_device.c ../camera/camera_isp.c \
 	../camera/camera_client.c
 cp audio_plugin.plist "$D/Info.plist"
-../../tools/linux-ios-sign "$D/SunfishAudio"
-llvm-nm -gU "$D/SunfishAudio" | grep -q '_SunfishAudio_Create' || { echo "no SunfishAudio_Create export"; exit 1; }
+if [ "$(uname -s)" = Darwin ]; then
+	$SIGN "$D"
+else
+	$SIGN "$D/SunfishAudio"
+fi
+$NM -gU "$D/SunfishAudio" | grep -q '_SunfishAudio_Create' || { echo "no SunfishAudio_Create export"; exit 1; }
 ls -la "$D"

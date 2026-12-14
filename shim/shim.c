@@ -393,8 +393,13 @@ void shim_main(uintptr_t dtb)
 		const char *add_args = 0, *del_args = 0;
 		menu_boot_args(act, &add_args, &del_args);
 		if (has_payload) {
-			if (spmi_ok)
+			if (spmi_ok) {
+#ifdef SHIM_STANDALONE
+				clear_reboot_reason();
+#else
 				set_reboot_bootloader();
+#endif
+			}
 			wdt_arm(30);
 		}
 		const char *why = loader_boot_ex(dtb, &lfb, add_args, del_args);

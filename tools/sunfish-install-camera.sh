@@ -123,13 +123,17 @@ FTAB=work/cam/imx355-mode2.txt VIMG=../restore/factory/vendor.img
 [ -s $FTAB ] || python3 -I tools/sunfish-camtab.py research/notes/camx/com.qti.sensormodule.primax_imx355.bin --out $FTAB
 F put $FTAB /var/local/cam/imx355-mode2.txt 644 >/dev/null
 S "mkdir -p /private/var/local/fw"
-for s in imx363 imx355; do
-	if [ ! -s work/cam/camera-$s.isp ]; then
-		debugfs -R "dump /lib64/camera/com.google.tuned.s5_$s.bin work/cam/tuned_$s.bin" $VIMG
-		python3 -I research/re/redfin/redfin-int/tools/redfin-camtune.py work/cam/tuned_$s.bin -o work/cam/camera-$s.isp
-	fi
-	F put work/cam/camera-$s.isp /private/var/local/fw/camera-$s.isp 644 >/dev/null
-done
+if [ -f research/re/redfin/redfin-int/tools/redfin-camtune.py ]; then
+	for s in imx363 imx355; do
+		if [ ! -s work/cam/camera-$s.isp ]; then
+			debugfs -R "dump /lib64/camera/com.google.tuned.s5_$s.bin work/cam/tuned_$s.bin" $VIMG
+			python3 -I research/re/redfin/redfin-int/tools/redfin-camtune.py work/cam/tuned_$s.bin -o work/cam/camera-$s.isp
+		fi
+		F put work/cam/camera-$s.isp /private/var/local/fw/camera-$s.isp 644 >/dev/null
+	done
+else
+	echo "note: redfin-camtune.py not present; using default ISP colour matrix"
+fi
 echo "installed: $TOOLS, /var/local/cam/{imx363-mode8,imx355-mode2}.txt, /private/var/local/fw/camera-{imx363,imx355}.isp"
 
 # 1b. the driver (camera_device.c): built by tools/build-userland-linux.sh; --undo leaves it (sunfish-install-audio.sh --undo)

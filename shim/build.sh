@@ -10,6 +10,24 @@
 #                                   show the logs on UFS on screen (showlog.c)
 # Needs llvm + lld + lz4; the DTB is the stock boot.img's (stock/dtb).
 set -euo pipefail
+CALLER_PWD="$PWD"
+resolve_path() {
+	case "$1" in
+		/*) printf '%s\n' "$1" ;;
+		*)  printf '%s/%s\n' "$CALLER_PWD" "$1" ;;
+	esac
+}
+PAYLOAD_ARG=""
+if [ -n "${1:-}" ]; then
+	PAYLOAD_ARG=$(resolve_path "$1")
+fi
+OUT_ARG=""
+if [ -n "${2:-}" ]; then
+	OUT_ARG=$(resolve_path "$2")
+fi
+if [ -n "${SHIM_DTB:-}" ]; then
+	SHIM_DTB=$(resolve_path "$SHIM_DTB")
+fi
 cd "$(dirname "$0")"
 ROOT=$(cd .. && pwd)
 if [ -d /opt/homebrew/opt/llvm/bin ]; then
@@ -60,15 +78,15 @@ if [ "${SHIM_ONLY:-0}" = 1 ]; then
 	ls -l out/Image out/Image.lz4
 	exit 0
 fi
-if [ -n "${1:-}" ]; then
-	cp "$1" out/ramdisk.bin
+if [ -n "$PAYLOAD_ARG" ]; then
+	cp "$PAYLOAD_ARG" out/ramdisk.bin
 else
 	# ABL dislikes a zero-size ramdisk on some builds: an empty newc cpio.
 	(cd out && rm -rf rd && mkdir rd && cd rd && find . | cpio -o -H newc --quiet | gzip -9 > ../ramdisk.bin)
 fi
 DEFAULT_OUT=out/shim-boot.img
 [ "${STANDALONE:-0}" = 1 ] && DEFAULT_OUT=out/shim-standalone.img
-OUT=${2:-$DEFAULT_OUT}
+OUT=${OUT_ARG:-$DEFAULT_OUT}
 DTB_PATH=${SHIM_DTB:-$ROOT/stock/dtb}
 [ -f "$DTB_PATH" ] || { echo "error: stock DTB not found at $DTB_PATH" >&2; exit 1; }
 MKBOOTIMG=${MKBOOTIMG:-"python3 $ROOT/tools/mkbootimg_v2.py"}

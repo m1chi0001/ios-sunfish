@@ -52,7 +52,7 @@ function Get-PixelDevices {
             $desc = $Matches[3].Trim()
             $state = $Matches[4].Trim()
 
-            $isPixel = ($vidPid -match '^18d1:(4ee0|4ee1|4ee2|4ee7|4ee8|d00d)$') -or
+            $isPixel = ($vidPid -match '^18d1:(4ee0|4ee1|4ee2|4ee7|4ee8|d001|d00d)$') -or
                        ($vidPid -match '^05ac:') -or
                        ($desc -match 'Pixel|Google|Fastboot|Android Bootloader|ADB|CDC|ECM|RNDIS|Sunfish')
             if ($isPixel) {

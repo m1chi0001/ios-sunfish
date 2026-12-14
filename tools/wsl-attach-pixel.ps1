@@ -54,7 +54,8 @@ function Get-PixelDevices {
 
             $isPixel = ($vidPid -match '^18d1:(4ee0|4ee1|4ee2|4ee7|4ee8|d001|d00d)$') -or
                        ($vidPid -match '^05ac:') -or
-                       ($desc -match 'Pixel|Google|Fastboot|Android Bootloader|ADB|CDC|ECM|RNDIS|Sunfish')
+                       ($vidPid -match '^1209:0001$') -or
+                       ($desc -match 'Pixel|Google|Fastboot|Android Bootloader|ADB|CDC|ECM|RNDIS|Sunfish|Sweet iOS|USB Ethernet')
             if ($isPixel) {
                 $results += [PSCustomObject]@{
                     BusId  = $busId

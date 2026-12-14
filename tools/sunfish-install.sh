@@ -252,7 +252,11 @@ cmd_backup() {
 		log "[dry-run] would dump: $parts"
 		return 0
 	fi
-	"$adb_bin" shell "id -u" | tr -d '\r' | grep -qx "0" || die "ADB is not running as root (boot OrangeFox/TWRP temporarily with 'fastboot boot recovery.img' first)."
+	if [ "$("$adb_bin" shell "id -u" | tr -d '\r')" != "0" ]; then
+		"$adb_bin" root >/dev/null 2>&1 || true
+		sleep 2
+	fi
+	"$adb_bin" shell "id -u" | tr -d '\r' | grep -qx "0" || die "ADB is not running as root (boot recovery / enable ADB root first)."
 	for p in $parts; do
 		local dst="$BACKUP_DIR/$p.img"
 		if [ -s "$dst" ]; then
@@ -260,7 +264,7 @@ cmd_backup() {
 			continue
 		fi
 		log "  pulling /dev/block/by-name/$p -> $dst"
-		"$adb_bin" shell "dd if=/dev/block/by-name/$p bs=4M 2>/dev/null" > "$dst" || warn "Failed to pull $p"
+		"$adb_bin" exec-out "dd if=/dev/block/by-name/$p bs=4M 2>/dev/null" > "$dst" || warn "Failed to pull $p"
 	done
 	(cd "$BACKUP_DIR" && sha256sum *.img > SHA256SUMS)
 	log "Backup complete: $BACKUP_DIR/SHA256SUMS"

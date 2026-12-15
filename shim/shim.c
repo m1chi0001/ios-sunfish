@@ -251,6 +251,111 @@ static void sunfish_pmic_gpios(void)
 	pmic_gpio_dump("volup", 4, 0xc100);
 }
 
+static int reg_wait_cond(uintptr_t addr, uint32_t mask, uint32_t want, unsigned ms)
+{
+	uint64_t t0 = ticks_now();
+	uint64_t limit = (uint64_t)ms * 19200ULL;
+	for (;;) {
+		if ((rd32(addr) & mask) == want)
+			return 0;
+		if (ticks_now() - t0 >= limit)
+			return -1;
+	}
+}
+
+static int reg_wait_set(uintptr_t addr, uint32_t mask, unsigned ms)
+{
+	return reg_wait_cond(addr, mask, mask, ms);
+}
+
+static int reg_wait_clear(uintptr_t addr, uint32_t mask, unsigned ms)
+{
+	return reg_wait_cond(addr, mask, 0, ms);
+}
+
+/*
+ * Enable USB30_PRIM GDSC, GCC clocks, and DWC3 device mode when ABL skips
+ * Fastboot (standalone boot_b). No SPMI reads/writes.
+ */
+static void sunfish_usb_init(void)
+{
+	uint32_t gdscr = rd32(0x0010f004UL);
+	uint32_t master = rd32(0x0010f010UL);
+
+	log_printf("usb: pre gdscr=%x master=%x\n", gdscr, master);
+	if ((gdscr & (1u << 31)) && !(master & (1u << 31))) {
+		log_printf("usb: already on\n");
+		return;
+	}
+
+	wr32(0x0010f004UL, gdscr & ~1u);
+	__asm__ volatile("dsb sy" ::: "memory");
+	if (reg_wait_set(0x0010f004UL, 1u << 31, 10)) {
+		log_printf("usb: gdsc timeout (%x)\n", rd32(0x0010f004UL));
+		return;
+	}
+
+	wr32(0x0010f020UL, 0x00000105u);
+	wr32(0x0010f01cUL, rd32(0x0010f01cUL) | 1u);
+	(void)reg_wait_clear(0x0010f01cUL, 1u, 2);
+
+	wr32(0x0010f038UL, 0x00000113u);
+	wr32(0x0010f034UL, rd32(0x0010f034UL) | 1u);
+	(void)reg_wait_clear(0x0010f034UL, 1u, 2);
+
+	static const uintptr_t noc_clks[] = {
+		0x0010502cUL, /* cfg_noc_usb3_prim_axi */
+		0x0018201cUL, /* aggre_usb3_prim_axi */
+		0x0016a004UL, /* ahb2phy_south */
+	};
+	for (unsigned i = 0; i < sizeof(noc_clks) / sizeof(noc_clks[0]); i++) {
+		wr32(noc_clks[i], rd32(noc_clks[i]) | 1u);
+		__asm__ volatile("dsb sy" ::: "memory");
+		(void)reg_wait_clear(noc_clks[i], 1u << 31, 2);
+	}
+	wr32(0x0018c008UL, rd32(0x0018c008UL) | 3u);
+	wr32(0x0018c010UL, rd32(0x0018c010UL) | 1u);
+	__asm__ volatile("dsb sy" ::: "memory");
+
+	uint32_t cfg_noc = rd32(0x0010502cUL);
+	uint32_t aggre = rd32(0x0018201cUL);
+	uint32_t ahb2phy = rd32(0x0016a004UL);
+	if ((cfg_noc & (1u << 31)) || (aggre & (1u << 31)) || (ahb2phy & (1u << 31))) {
+		log_printf("usb: noc/phy clk fail noc=%x agg=%x phy=%x\n",
+			   cfg_noc, aggre, ahb2phy);
+		return;
+	}
+
+	static const uintptr_t usb_br[] = {
+		0x0010f014UL, /* sleep */
+		0x0010f018UL, /* utmi */
+		0x0010f050UL, /* phy_aux */
+		0x0010f054UL, /* phy_pipe */
+		0x0010f058UL, /* phy_com_aux */
+		0x0010f010UL, /* master */
+	};
+	for (unsigned i = 0; i < sizeof(usb_br) / sizeof(usb_br[0]); i++) {
+		wr32(usb_br[i], rd32(usb_br[i]) | 1u);
+		__asm__ volatile("dsb sy" ::: "memory");
+	}
+	(void)reg_wait_clear(0x0010f010UL, 1u << 31, 2);
+
+	master = rd32(0x0010f010UL);
+	log_printf("usb: post gdscr=%x master=%x utmi=%x aux=%x\n",
+		   rd32(0x0010f004UL), master, rd32(0x0010f018UL), rd32(0x0010f050UL));
+	if (!(master & (1u << 31))) {
+		uint32_t id = rd32(0x0a60c120UL);
+		uint32_t gctl = rd32(0x0a60c110UL);
+		if ((id >> 16) == 0x5533u) {
+			wr32(0x0a60c110UL, (gctl & ~((3u << 12) | (1u << 11))) | (2u << 12));
+			__asm__ volatile("dsb sy" ::: "memory");
+			log_printf("usb: dwc3 id=%x gctl %x->%x\n", id, gctl, rd32(0x0a60c110UL));
+		} else {
+			log_printf("usb: unexpected dwc3 id=%x\n", id);
+		}
+	}
+}
+
 /* Plain RAM where XNU will live: is it there and writable with the MMU off? */
 static void log_ram(void)
 {
@@ -310,6 +415,8 @@ void shim_main(uintptr_t dtb)
 	reset();
 #endif
 	save_log("ufs up");
+	sunfish_usb_init();
+	save_log("usb init");
 #ifdef SHIM_SMMUPROBE
 	wdt_arm(20);
 	smmuprobe_run();

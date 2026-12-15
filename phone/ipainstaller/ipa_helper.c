@@ -470,6 +470,18 @@ static int plist_get_str(CFDictionaryRef dict, CFStringRef key, char *out, size_
 /* Recursively inspect & ad-hoc sign every Mach-O inside bundle_dir */
 static int sign_bundle_machos(const char *dir, const char *bundle_id, int *signed_cnt)
 {
+	char effective_bid[256];
+	snprintf(effective_bid, sizeof(effective_bid), "%s", bundle_id);
+	char info_path[PATH_MAX];
+	snprintf(info_path, sizeof(info_path), "%s/Info.plist", dir);
+	CFDictionaryRef dir_info = read_plist_dict(info_path);
+	if (dir_info) {
+		char sub_bid[256] = {0};
+		if (plist_get_str(dir_info, CFSTR("CFBundleIdentifier"), sub_bid, sizeof(sub_bid)) == 0 && sub_bid[0])
+			snprintf(effective_bid, sizeof(effective_bid), "%s", sub_bid);
+		CFRelease(dir_info);
+	}
+
 	DIR *d = opendir(dir);
 	if (!d)
 		return -1;
@@ -485,7 +497,7 @@ static int sign_bundle_machos(const char *dir, const char *bundle_id, int *signe
 		if (S_ISLNK(st.st_mode))
 			continue;
 		if (S_ISDIR(st.st_mode)) {
-			if (sign_bundle_machos(p, bundle_id, signed_cnt) < 0) {
+			if (sign_bundle_machos(p, effective_bid, signed_cnt) < 0) {
 				closedir(d);
 				return -1;
 			}
@@ -506,11 +518,12 @@ static int sign_bundle_machos(const char *dir, const char *bundle_id, int *signe
 				closedir(d);
 				return -2;
 			}
-			if (macho_adhoc_sign(p, bundle_id, err, sizeof(err)) < 0) {
+			if (macho_adhoc_sign(p, effective_bid, err, sizeof(err)) < 0) {
 				fprintf(stderr, "Blad podpisywania %s: %s\n", de->d_name, err);
 				closedir(d);
 				return -1;
 			}
+			chmod(p, (st.st_mode & 0777u) | 0755u);
 			(*signed_cnt)++;
 		}
 	}
@@ -633,13 +646,17 @@ static int cmd_install(const char *ipa_path)
 		rm_rf(workdir);
 		return 1;
 	}
-	char bundle_id[256] = {0}, exec_name[256] = {0};
+	char bundle_id[256] = {0}, exec_name[256] = {0}, min_os[64] = {0};
 	if (plist_get_str(info, CFSTR("CFBundleIdentifier"), bundle_id, sizeof(bundle_id)) < 0 ||
 	    plist_get_str(info, CFSTR("CFBundleExecutable"), exec_name, sizeof(exec_name)) < 0) {
 		CFRelease(info);
 		fprintf(stderr, "Info.plist nie zawiera CFBundleIdentifier lub CFBundleExecutable.\n");
 		rm_rf(workdir);
 		return 1;
+	}
+	if (plist_get_str(info, CFSTR("MinimumOSVersion"), min_os, sizeof(min_os)) == 0 && atoi(min_os) > 16) {
+		printf("Ostrzezenie: aplikacja wymaga iOS %s (urzadzenie ma iOS 16.7.16) - moze sie nie uruchomic.\n", min_os);
+		fflush(stdout);
 	}
 	CFRelease(info);
 
@@ -750,17 +767,19 @@ static int cmd_list(void)
 		if (access(marker, F_OK) != 0)
 			continue;
 		snprintf(info_path, sizeof(info_path), "%s/%s/Info.plist", APPS_DIR, de->d_name);
-		char bid[256] = "(nieznane)", dname[256] = "";
+		char bid[256] = "(nieznane)", dname[256] = "", ver[128] = "";
 		CFDictionaryRef info = read_plist_dict(info_path);
 		if (info) {
 			plist_get_str(info, CFSTR("CFBundleIdentifier"), bid, sizeof(bid));
 			if (plist_get_str(info, CFSTR("CFBundleDisplayName"), dname, sizeof(dname)) < 0)
 				plist_get_str(info, CFSTR("CFBundleName"), dname, sizeof(dname));
+			if (plist_get_str(info, CFSTR("CFBundleShortVersionString"), ver, sizeof(ver)) < 0)
+				plist_get_str(info, CFSTR("CFBundleVersion"), ver, sizeof(ver));
 			CFRelease(info);
 		}
 		if (!dname[0])
 			snprintf(dname, sizeof(dname), "%s", de->d_name);
-		printf("%s\t%s\t%s\n", de->d_name, bid, dname);
+		printf("%s\t%s\t%s\t%s\n", de->d_name, bid, dname, ver);
 	}
 	closedir(d);
 	return 0;
